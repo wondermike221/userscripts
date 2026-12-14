@@ -2882,6 +2882,15 @@ ${formattedAssets}`;
 	}
 	//#endregion
 	//#region src/snow/modules/routing/workflows/returns.ts
+	var FIRST_STRIKE_TEMPLATES = {
+		Workday: workdayFirstStrikeTemplate,
+		PeopleX: peopleXFirstStrikeTemplate,
+		Fieldglass: fieldglassFirstStrikeTemplate
+	};
+	function resolveFirstStrikeTemplate(data) {
+		const build = FIRST_STRIKE_TEMPLATES[data.user.dv_u_worker_source ?? ""];
+		return build ? build(data) : null;
+	}
 	var exitWorkflow = {
 		label: "Exit Ticket",
 		load: async () => {
@@ -2896,15 +2905,11 @@ ${formattedAssets}`;
 			const data = await fetchTicketData();
 			if (!data || data.type !== "sc_task") return errorNode("Open an SC task first");
 			const kbs = [["kbProcess", step.kb("KB: Exit Process", "https://placeholder.example.com/exit-process")], ["kbFedex", step.kb("KB: FedEx Return Labels", "https://placeholder.example.com/fedex-returns")]];
+			const resolved = resolveFirstStrikeTemplate(data);
 			const source = data.user.dv_u_worker_source;
-			const emailStep = source === "Workday" ? ["send", step.action("Send Workday Template", () => sendEmailFromTemplate(workdayFirstStrikeTemplate(data)))] : source === "PeopleX" ? ["send", step.action("Send PeopleX Template", () => sendEmailFromTemplate(peopleXFirstStrikeTemplate(data)))] : source === "Fieldglass" ? ["send", step.action("Send Fieldglass Template", () => sendEmailFromTemplate(fieldglassFirstStrikeTemplate(data)))] : ["chooseTemplate", step.branch("Choose Template", async () => [
-				"Workday",
-				"PeopleX",
-				"Fieldglass"
-			], (value) => {
-				if (value === "Workday") sendEmailFromTemplate(workdayFirstStrikeTemplate(data));
-				else if (value === "PeopleX") sendEmailFromTemplate(peopleXFirstStrikeTemplate(data));
-				else if (value === "Fieldglass") sendEmailFromTemplate(fieldglassFirstStrikeTemplate(data));
+			const emailStep = resolved ? ["send", step.action(`Send ${source} Template`, () => sendEmailFromTemplate(resolved))] : ["chooseTemplate", step.branch("Choose Template", async () => Object.keys(FIRST_STRIKE_TEMPLATES), (value) => {
+				const build = FIRST_STRIKE_TEMPLATES[value];
+				if (build) sendEmailFromTemplate(build(data));
 			})];
 			return buildSteps([...kbs, emailStep]);
 		}
@@ -2943,10 +2948,9 @@ ${formattedAssets}`;
 		}
 	}
 	function detectMobileTicketType(data) {
-		const type = (data.task.x_ebay_core_config_type ?? "").toLowerCase();
 		const subtype = (data.task.x_ebay_core_config_subtype ?? "").toLowerCase();
-		if (type.includes("replacement") || subtype.includes("replacement")) return "replacement";
-		if (type.includes("new") || subtype.includes("new")) return "new";
+		if (subtype.includes("replacement")) return "replacement";
+		if (subtype.includes("new")) return "new";
 		return "unknown";
 	}
 	function isAWF(data) {
@@ -3348,10 +3352,721 @@ ${typeContext}
 		});
 	}
 	//#endregion
+	//#region src/utils/pressHoldMenu.ts
+	function attachPressHoldMenu(trigger, config) {
+		const holdDelayMs = config.holdDelayMs ?? 350;
+		let holdTimer = null;
+		let menu = null;
+		let activeOptionIndex = -1;
+		function onPointerDown(e) {
+			e.preventDefault();
+			const cancelIfReleasedEarly = () => {
+				if (holdTimer !== null) clearTimeout(holdTimer);
+				holdTimer = null;
+				window.removeEventListener("pointerup", cancelIfReleasedEarly);
+				config.onQuickClick();
+			};
+			window.addEventListener("pointerup", cancelIfReleasedEarly, { once: true });
+			holdTimer = setTimeout(() => {
+				window.removeEventListener("pointerup", cancelIfReleasedEarly);
+				openMenu(e.clientX, e.clientY);
+			}, holdDelayMs);
+		}
+		function openMenu(originX, originY) {
+			menu = document.createElement("div");
+			menu.style.cssText = `
+      position: fixed;
+      z-index: 2147483647;
+      background: #1e1e1e;
+      color: #fff;
+      border-radius: 6px;
+      box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+      font-family: Calibri, sans-serif;
+      font-size: 13px;
+      overflow: hidden;
+      min-width: 160px;
+    `;
+			const rect = trigger.getBoundingClientRect();
+			menu.style.left = `${rect.left}px`;
+			menu.style.top = `${rect.bottom + 4}px`;
+			config.options.forEach((opt) => {
+				const item = document.createElement("div");
+				item.textContent = opt.label;
+				item.style.cssText = "padding:8px 12px;cursor:pointer;white-space:nowrap;";
+				menu.appendChild(item);
+			});
+			document.body.appendChild(menu);
+			window.addEventListener("pointermove", onPointerMove);
+			window.addEventListener("pointerup", onMenuPointerUp, { once: true });
+			updateHighlight(originX, originY);
+		}
+		function updateHighlight(x, y) {
+			if (!menu) return;
+			activeOptionIndex = -1;
+			[...menu.children].forEach((child, i) => {
+				const item = child;
+				const r = item.getBoundingClientRect();
+				const isOver = x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+				item.style.background = isOver ? "#3a3a3a" : "transparent";
+				if (isOver) activeOptionIndex = i;
+			});
+		}
+		function onPointerMove(e) {
+			updateHighlight(e.clientX, e.clientY);
+		}
+		function onMenuPointerUp() {
+			const selected = activeOptionIndex >= 0 ? config.options[activeOptionIndex] : null;
+			closeMenu();
+			selected?.onSelect();
+		}
+		function closeMenu() {
+			window.removeEventListener("pointermove", onPointerMove);
+			menu?.remove();
+			menu = null;
+			activeOptionIndex = -1;
+		}
+		trigger.addEventListener("pointerdown", onPointerDown);
+		return function detach() {
+			trigger.removeEventListener("pointerdown", onPointerDown);
+			if (holdTimer !== null) clearTimeout(holdTimer);
+			closeMenu();
+		};
+	}
+	//#endregion
+	//#region src/snow/modules/routing/popupMailtoInjection.ts
+	var MARKER_ATTR = "data-userscript";
+	var MARKER_VALUE = "templated-mailto";
+	function watchFirstStrikePopup(data) {
+		const email = data.user.dv_email;
+		if (!email) return () => {};
+		const tryInject = () => inject(data, email);
+		const observer = new MutationObserver(tryInject);
+		observer.observe(document.documentElement, {
+			childList: true,
+			subtree: true
+		});
+		tryInject();
+		return () => observer.disconnect();
+	}
+	function inject(data, email) {
+		const input = ShadowQuery.find(`now-input[value="${escapeAttrValue(email)}"]`);
+		if (!input) return;
+		if (input.querySelector(`[${MARKER_ATTR}="${MARKER_VALUE}"]`)) return;
+		const button = document.createElement("button");
+		button.setAttribute("slot", "end");
+		button.setAttribute(MARKER_ATTR, MARKER_VALUE);
+		button.textContent = "✉";
+		button.title = "Templated email — click: auto-pick template, hold: choose template";
+		button.style.cssText = "border:none;background:transparent;cursor:pointer;font-size:14px;padding:4px;";
+		attachPressHoldMenu(button, {
+			onQuickClick: () => {
+				const template = resolveFirstStrikeTemplate(data);
+				if (template) sendEmailFromTemplate(template);
+				else (0, _violentmonkey_ui.showToast)("No auto-detected template — hold the button to pick one", { theme: "dark" });
+			},
+			options: Object.entries(FIRST_STRIKE_TEMPLATES).map(([label, build]) => ({
+				label,
+				onSelect: () => sendEmailFromTemplate(build(data))
+			}))
+		});
+		input.appendChild(button);
+	}
+	function escapeAttrValue(value) {
+		return value.replace(/["\\]/g, "\\$&");
+	}
+	//#endregion
+	//#region src/snow/modules/routing/ticketRouting.ts
+	function getRoutingKey(data) {
+		const record = data.type === "sc_task" ? data.task : data.incident;
+		return {
+			category: record.x_ebay_core_config_category ?? "",
+			subtype: record.x_ebay_core_config_subtype ?? "",
+			type: record.x_ebay_core_config_type ?? ""
+		};
+	}
+	var ROUTES = [
+		{
+			type: "computers___equipment_return_it_equipment",
+			table: "sc_task",
+			categoryLabel: "Computers & Equipment",
+			typeLabel: "Return IT Equipment",
+			workflow: firstStrikeWorkflow,
+			rovePath: "Returns → First Strike Email",
+			altHint: "Returns → Exit Ticket is the manual alternative.",
+			popupInjection: watchFirstStrikePopup
+		},
+		{
+			type: "computers___equipment_order_computer_accessories",
+			table: "sc_task",
+			categoryLabel: "Computers & Equipment",
+			typeLabel: "Order Computer Accessories",
+			workflow: accessoryDropshipWorkflow,
+			rovePath: "Accessory → Accessory Dropship"
+		},
+		{
+			type: "computers___equipment_order_yubikey",
+			table: "sc_task",
+			categoryLabel: "Computers & Equipment",
+			typeLabel: "Order Yubikey",
+			workflow: yubikeyWorkflow,
+			rovePath: "Accessory → YubiKey Ticket"
+		},
+		{
+			type: "mobile_service___equipment_order_mobile_device",
+			table: "sc_task",
+			categoryLabel: "Mobile Service & Equipment",
+			typeLabel: "Order Mobile Device",
+			workflow: mobileOrderWorkflow,
+			rovePath: "Mobile → Mobile Order"
+		}
+	];
+	var KNOWN_UNIMPLEMENTED = {
+		computers___equipment_deploy_equipment: "Computers & Equipment → Deploy Equipment",
+		software_repair: "Software → Repair",
+		cs_tech_communicator: "CS Tech → Communicator",
+		cs_tech_piggyback: "CS Tech → Piggyback",
+		cs_tech_genesys_cloud: "CS Tech → Genesys Cloud",
+		cs_tech_agent_desktop: "CS Tech → Agent Desktop",
+		collaboration_systems_peoplex: "Collaboration Systems → PeopleX",
+		collaboration_systems_zoom: "Collaboration Systems → Zoom",
+		collaboration_systems_google_workspace: "Collaboration Systems → Google Workspace",
+		itss_infrastructure_citrix_support: "ITSS Infrastructure → Citrix Support",
+		mobile_service___equipment_mobile_service_issue: "Mobile Service & Equipment → Mobile Service Issue",
+		mobile_service___equipment_international_roaming: "Mobile Service & Equipment → International Roaming",
+		mobile_service___equipment_mobile_number_transfer: "Mobile Service & Equipment → Mobile Number Transfer",
+		mobile_service___equipment_return_it_equipment: "Mobile Service & Equipment → Return IT Equipment (mobile-specific, not the computers___equipment return flow)"
+	};
+	function detectRoute(data) {
+		const key = getRoutingKey(data);
+		const route = ROUTES.find((r) => r.type === key.type);
+		if (route) {
+			if (route.table !== data.type) return {
+				kind: "unimplemented",
+				key,
+				label: `${route.categoryLabel} → ${route.typeLabel} (automation exists for ${route.table}, not yet for ${data.type})`
+			};
+			return {
+				kind: "match",
+				key,
+				route
+			};
+		}
+		const label = KNOWN_UNIMPLEMENTED[key.type];
+		if (label) return {
+			kind: "unimplemented",
+			key,
+			label
+		};
+		return {
+			kind: "unknown",
+			key
+		};
+	}
+	//#endregion
+	//#region src/snow/modules/routing/autoSurface.ts
+	var activePopupDisposer = null;
+	function initAutoSurface(rove) {
+		(0, solid_js.createEffect)(() => {
+			const { table, sysId } = getCurrentRecord();
+			if (!table || !sysId) {
+				activePopupDisposer?.();
+				activePopupDisposer = null;
+				return;
+			}
+			checkAndSurface(rove);
+		});
+	}
+	async function checkAndSurface(rove) {
+		activePopupDisposer?.();
+		activePopupDisposer = null;
+		const data = await fetchTicketData();
+		if (!data) return;
+		const result = detectRoute(data);
+		if (result.kind === "match") {
+			if (data.type === "sc_task" && result.route.popupInjection) activePopupDisposer = result.route.popupInjection(data);
+			(0, _violentmonkey_ui.showToast)(buildMatchToast(result, rove), {
+				theme: "dark",
+				duration: 1e4
+			});
+		} else if (result.kind === "unimplemented") (0, _violentmonkey_ui.showToast)(`${result.label} has no automation yet — handle manually via Rove.`, { theme: "dark" });
+		else console.log("[snow] no automation route for", result.key);
+	}
+	function buildMatchToast(result, rove) {
+		const container = document.createElement("div");
+		const message = document.createElement("div");
+		message.textContent = `${result.route.categoryLabel} → ${result.route.typeLabel}: ${result.route.rovePath}`;
+		container.appendChild(message);
+		if (result.route.altHint) {
+			const hint = document.createElement("div");
+			hint.textContent = result.route.altHint;
+			hint.style.opacity = "0.75";
+			hint.style.fontSize = "0.85em";
+			container.appendChild(hint);
+		}
+		const button = document.createElement("button");
+		button.textContent = "Open Rove";
+		button.style.marginTop = "8px";
+		button.addEventListener("click", () => rove.show());
+		container.appendChild(button);
+		return container;
+	}
+	//#endregion
+	//#region ../pretty-diff-json/src/types.ts
+	var SchemaMismatchError = class extends Error {
+		constructor(path, description) {
+			super(`Schema mismatch at "${path}": ${description}`);
+			this.name = "SchemaMismatchError";
+			this.path = path;
+		}
+	};
+	//#endregion
+	//#region ../pretty-diff-json/src/diff.ts
+	function getValueType(v) {
+		if (v === null) return "null";
+		if (Array.isArray(v)) return "array";
+		return typeof v;
+	}
+	function diffValues(key, path, oldVal, newVal) {
+		const oldType = getValueType(oldVal);
+		const newType = getValueType(newVal);
+		if (oldType !== newType) {
+			if (oldType !== "null" && newType !== "null") throw new SchemaMismatchError(path, `type changed from ${oldType} to ${newType}`);
+			return {
+				key,
+				path,
+				type: "changed",
+				oldValue: oldVal,
+				newValue: newVal
+			};
+		}
+		if (oldType === "object") {
+			const children = diffObjects(oldVal, newVal, path);
+			return {
+				key,
+				path,
+				type: children.some((n) => n.type !== "unchanged") ? "changed" : "unchanged",
+				children
+			};
+		}
+		if (oldType === "array") {
+			if (JSON.stringify(oldVal) === JSON.stringify(newVal)) return {
+				key,
+				path,
+				type: "unchanged",
+				oldValue: oldVal,
+				newValue: newVal
+			};
+			return {
+				key,
+				path,
+				type: "changed",
+				oldValue: oldVal,
+				newValue: newVal
+			};
+		}
+		if (oldVal === newVal) return {
+			key,
+			path,
+			type: "unchanged",
+			oldValue: oldVal,
+			newValue: newVal
+		};
+		return {
+			key,
+			path,
+			type: "changed",
+			oldValue: oldVal,
+			newValue: newVal
+		};
+	}
+	function diffObjects(oldObj, newObj, parentPath) {
+		const allKeys = /* @__PURE__ */ new Set([...Object.keys(oldObj), ...Object.keys(newObj)]);
+		const nodes = [];
+		for (const key of allKeys) {
+			const path = parentPath ? `${parentPath}.${key}` : key;
+			const inOld = key in oldObj;
+			const inNew = key in newObj;
+			if (inOld && !inNew) nodes.push({
+				key,
+				path,
+				type: "removed",
+				oldValue: oldObj[key]
+			});
+			else if (!inOld && inNew) nodes.push({
+				key,
+				path,
+				type: "added",
+				newValue: newObj[key]
+			});
+			else nodes.push(diffValues(key, path, oldObj[key], newObj[key]));
+		}
+		return nodes;
+	}
+	function diffJson(oldObj, newObj) {
+		const nodes = diffObjects(oldObj, newObj, "");
+		return {
+			hasChanges: nodes.some((n) => n.type !== "unchanged"),
+			nodes
+		};
+	}
+	//#endregion
+	//#region src/snow/modules/jsonDiffEnhancer.ts
+	var MARKER = "data-jdiff";
+	var scanQueued = false;
+	function initJsonDiffEnhancer() {
+		new MutationObserver(() => {
+			if (!scanQueued) {
+				scanQueued = true;
+				requestAnimationFrame(() => {
+					scanQueued = false;
+					scan();
+				});
+			}
+		}).observe(document.documentElement, {
+			childList: true,
+			subtree: true
+		});
+		scan();
+	}
+	function scan() {
+		for (const el of ShadowQuery.findAll(".now-label-value-value")) {
+			const marked = el.getAttribute(MARKER);
+			if (marked === "enhanced" || marked === "dismissed") continue;
+			try {
+				tryEnhance(el);
+			} catch (err) {
+				console.error("[snow] jsonDiffEnhancer: skipped a field", err, el);
+			}
+		}
+	}
+	function tryEnhance(valueEl) {
+		const prevEl = valueEl.querySelector(".now-label-value-previous");
+		if (!prevEl) return;
+		const newSpan = valueEl.querySelector(":scope > span:not(.now-label-value-previous)");
+		if (!newSpan) return;
+		const newText = newSpan.textContent?.trim() ?? "";
+		const oldText = (prevEl.querySelector("span") ?? prevEl).textContent?.trim() ?? "";
+		const newObj = resolveJsonSide(newText);
+		const oldObj = resolveJsonSide(oldText);
+		if (newObj && oldObj && (looksLikeJsonObj(newText) || looksLikeJsonObj(oldText))) {
+			try {
+				const result = diffJson(oldObj, newObj);
+				enhanceWith(valueEl, (restore) => buildJsonDiffEl(valueEl, result, restore));
+			} catch {}
+			return;
+		}
+		if (newText.includes("\n") || oldText.includes("\n")) enhanceWith(valueEl, (restore) => buildTextDiffEl(valueEl, oldText, newText, restore));
+	}
+	function looksLikeJsonObj(text) {
+		return text.startsWith("{") && text.endsWith("}") && text.length > 2;
+	}
+	function isPlainObj(val) {
+		return typeof val === "object" && val !== null && !Array.isArray(val);
+	}
+	var EMPTY_PLACEHOLDER = "Empty";
+	function resolveJsonSide(text) {
+		if (text === EMPTY_PLACEHOLDER) return {};
+		if (!looksLikeJsonObj(text)) return null;
+		try {
+			const parsed = JSON.parse(text);
+			return isPlainObj(parsed) ? parsed : null;
+		} catch {
+			return null;
+		}
+	}
+	function enhanceWith(valueEl, build) {
+		const savedChildren = Array.from(valueEl.children).map((c) => ({
+			el: c,
+			display: c.style.display
+		}));
+		const savedTexts = Array.from(valueEl.childNodes).filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => ({
+			node: n,
+			data: n.data
+		}));
+		let diffEl;
+		const restore = () => {
+			valueEl.setAttribute(MARKER, "dismissed");
+			diffEl.remove();
+			for (const { el: child, display } of savedChildren) child.style.display = display;
+			for (const { node, data } of savedTexts) node.data = data;
+		};
+		diffEl = build(restore);
+		valueEl.setAttribute(MARKER, "enhanced");
+		for (const { el: child } of savedChildren) child.style.display = "none";
+		for (const { node } of savedTexts) node.data = "";
+		valueEl.prepend(diffEl);
+	}
+	function getAmbientColors(el) {
+		const fg = getComputedStyle(el).color || "CanvasText";
+		let current = el;
+		let bg = "";
+		while (current) {
+			const c = getComputedStyle(current).backgroundColor;
+			if (c && c !== "rgba(0, 0, 0, 0)" && c !== "transparent") {
+				bg = c;
+				break;
+			}
+			const parent = current.parentElement;
+			if (parent) {
+				current = parent;
+				continue;
+			}
+			const root = current.getRootNode();
+			current = root instanceof ShadowRoot ? root.host : null;
+		}
+		return {
+			fg,
+			bg: bg || "Canvas",
+			border: `color-mix(in srgb, ${fg} 25%, transparent)`
+		};
+	}
+	function tint(base, hue, pct) {
+		return `color-mix(in srgb, ${base} ${100 - pct}%, ${hue} ${pct}%)`;
+	}
+	function buildPalette(ambient) {
+		return {
+			added: {
+				bg: tint(ambient.bg, "green", 14),
+				fg: tint(ambient.fg, "green", 55)
+			},
+			removed: {
+				bg: tint(ambient.bg, "red", 14),
+				fg: tint(ambient.fg, "red", 55)
+			},
+			changed: {
+				bg: tint(ambient.bg, "orange", 14),
+				fg: tint(ambient.fg, "orange", 55)
+			},
+			neutralFg: ambient.fg,
+			neutralBg: ambient.bg,
+			border: ambient.border
+		};
+	}
+	function buildFooter(palette, restore) {
+		const footer = document.createElement("div");
+		footer.style.cssText = `text-align:right;padding:2px 8px;font-size:10px;color:${palette.neutralFg};opacity:.7;background:${tint(palette.neutralBg, palette.neutralFg, 4)};border-top:1px solid ${palette.border};cursor:pointer;`;
+		footer.textContent = "show original";
+		footer.addEventListener("click", restore);
+		return footer;
+	}
+	function buildJsonDiffEl(valueEl, result, restore) {
+		const palette = buildPalette(getAmbientColors(valueEl));
+		const wrap = document.createElement("div");
+		wrap.style.cssText = `font-family:monospace;font-size:12px;border:1px solid ${palette.border};border-radius:4px;overflow:hidden;margin:2px 0 4px;color:${palette.neutralFg};background:${palette.neutralBg};`;
+		const tbl = document.createElement("table");
+		tbl.style.cssText = "width:100%;border-collapse:collapse;";
+		const changed = result.nodes.filter((n) => n.type !== "unchanged");
+		const unchangedNodes = result.nodes.filter((n) => n.type === "unchanged");
+		if (changed.length === 0) {
+			const td = tbl.insertRow().insertCell();
+			td.colSpan = 3;
+			td.style.cssText = `padding:4px 8px;color:${palette.neutralFg};opacity:.7;font-style:italic;`;
+			td.textContent = "No changes detected";
+		} else for (const node of changed) appendJsonRows(node, tbl, 0, palette);
+		if (unchangedNodes.length > 0) {
+			const td = tbl.insertRow().insertCell();
+			td.colSpan = 3;
+			td.style.cssText = `padding:3px 8px;color:${palette.neutralFg};opacity:.7;font-size:11px;cursor:pointer;user-select:none;background:${tint(palette.neutralBg, palette.neutralFg, 4)};border-top:1px solid ${palette.border};`;
+			const label = (open) => `${open ? "▼" : "▶"} ${unchangedNodes.length} unchanged field${unchangedNodes.length !== 1 ? "s" : ""}`;
+			td.textContent = label(false);
+			let open = false;
+			const hiddenRows = [];
+			td.addEventListener("click", () => {
+				open = !open;
+				td.textContent = label(open);
+				if (hiddenRows.length === 0) for (const node of unchangedNodes) hiddenRows.push(...appendJsonRows(node, tbl, 0, palette));
+				else for (const r of hiddenRows) r.style.display = open ? "" : "none";
+			});
+		}
+		wrap.appendChild(tbl);
+		wrap.appendChild(buildFooter(palette, restore));
+		return wrap;
+	}
+	function appendJsonRows(node, tbl, depth, palette) {
+		const rows = [];
+		const row = tbl.insertRow();
+		rows.push(row);
+		const variant = node.type === "added" ? {
+			bg: palette.added.bg,
+			fg: palette.added.fg,
+			prefix: "+"
+		} : node.type === "removed" ? {
+			bg: palette.removed.bg,
+			fg: palette.removed.fg,
+			prefix: "−"
+		} : node.type === "changed" ? {
+			bg: palette.changed.bg,
+			fg: palette.changed.fg,
+			prefix: "~"
+		} : {
+			bg: "transparent",
+			fg: palette.neutralFg,
+			prefix: " "
+		};
+		row.style.backgroundColor = variant.bg;
+		const prefixCell = row.insertCell();
+		prefixCell.style.cssText = `width:16px;padding:2px 6px;color:${variant.fg};font-weight:bold;vertical-align:top;`;
+		prefixCell.textContent = variant.prefix;
+		const keyCell = row.insertCell();
+		keyCell.style.cssText = `padding:2px 4px;padding-left:${4 + depth * 12}px;color:${palette.neutralFg};white-space:nowrap;vertical-align:top;`;
+		keyCell.textContent = node.key;
+		const valCell = row.insertCell();
+		valCell.style.cssText = "padding:2px 8px;word-break:break-all;vertical-align:top;";
+		if ("children" in node) {
+			valCell.style.color = palette.neutralFg;
+			valCell.style.opacity = ".7";
+			valCell.textContent = `{ ${node.children.length} field${node.children.length !== 1 ? "s" : ""} }`;
+			for (const child of node.children) rows.push(...appendJsonRows(child, tbl, depth + 1, palette));
+		} else if (node.type === "changed") {
+			const oldSpan = document.createElement("span");
+			oldSpan.style.cssText = `text-decoration:line-through;color:${palette.removed.fg};margin-right:2px;`;
+			oldSpan.textContent = formatVal("oldValue" in node ? node.oldValue : void 0);
+			const newSpan = document.createElement("span");
+			newSpan.style.color = palette.added.fg;
+			newSpan.textContent = formatVal("newValue" in node ? node.newValue : void 0);
+			valCell.append(oldSpan, " → ", newSpan);
+		} else {
+			valCell.textContent = formatVal("newValue" in node ? node.newValue : "oldValue" in node ? node.oldValue : void 0);
+			valCell.style.color = variant.fg;
+		}
+		return rows;
+	}
+	function formatVal(val) {
+		if (val === null || val === void 0) return "null";
+		if (typeof val === "string") return val.length > 100 ? `"${val.slice(0, 97)}…"` : `"${val}"`;
+		return JSON.stringify(val) ?? "null";
+	}
+	function diffArrays(a, b) {
+		const n = a.length;
+		const m = b.length;
+		const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+		for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+		const ops = [];
+		const push = (type, item) => {
+			const last = ops[ops.length - 1];
+			if (last && last.type === type) last.items.push(item);
+			else ops.push({
+				type,
+				items: [item]
+			});
+		};
+		let i = 0;
+		let j = 0;
+		while (i < n && j < m) if (a[i] === b[j]) {
+			push("equal", a[i]);
+			i++;
+			j++;
+		} else if (dp[i + 1][j] >= dp[i][j + 1]) {
+			push("remove", a[i]);
+			i++;
+		} else {
+			push("add", b[j]);
+			j++;
+		}
+		while (i < n) {
+			push("remove", a[i]);
+			i++;
+		}
+		while (j < m) {
+			push("add", b[j]);
+			j++;
+		}
+		return ops;
+	}
+	function tokenizeWords(line) {
+		return line.split(/(\s+)/).filter((t) => t.length > 0);
+	}
+	function buildTextDiffEl(valueEl, oldText, newText, restore) {
+		const palette = buildPalette(getAmbientColors(valueEl));
+		const wrap = document.createElement("div");
+		wrap.style.cssText = `font-family:monospace;font-size:12px;line-height:1.5;border:1px solid ${palette.border};border-radius:4px;overflow:hidden;margin:2px 0 4px;background:${palette.neutralBg};color:${palette.neutralFg};`;
+		const body = document.createElement("div");
+		body.style.cssText = "padding:4px 0;white-space:pre-wrap;word-break:break-word;";
+		const lineOps = diffArrays(oldText.split("\n"), newText.split("\n"));
+		for (let idx = 0; idx < lineOps.length; idx++) {
+			const op = lineOps[idx];
+			if (op.type === "equal") {
+				for (const line of op.items) body.appendChild(buildLineRow(" ", line, palette.neutralFg, "transparent"));
+				continue;
+			}
+			if (op.type === "remove") {
+				const next = lineOps[idx + 1];
+				if (next && next.type === "add") {
+					const removedLines = op.items;
+					const addedLines = next.items;
+					const pairCount = Math.min(removedLines.length, addedLines.length);
+					for (let k = 0; k < pairCount; k++) body.appendChild(buildWordDiffRow(removedLines[k], addedLines[k], palette));
+					for (let k = pairCount; k < removedLines.length; k++) body.appendChild(buildLineRow("-", removedLines[k], palette.removed.fg, palette.removed.bg));
+					for (let k = pairCount; k < addedLines.length; k++) body.appendChild(buildLineRow("+", addedLines[k], palette.added.fg, palette.added.bg));
+					idx++;
+					continue;
+				}
+				for (const line of op.items) body.appendChild(buildLineRow("-", line, palette.removed.fg, palette.removed.bg));
+				continue;
+			}
+			for (const line of op.items) body.appendChild(buildLineRow("+", line, palette.added.fg, palette.added.bg));
+		}
+		wrap.appendChild(body);
+		wrap.appendChild(buildFooter(palette, restore));
+		return wrap;
+	}
+	function buildLineRow(marker, text, fg, bg) {
+		const row = document.createElement("div");
+		row.style.cssText = `display:flex;background:${bg};`;
+		const gutter = document.createElement("span");
+		gutter.style.cssText = `flex:none;width:18px;text-align:center;color:${fg};opacity:.75;user-select:none;`;
+		gutter.textContent = marker;
+		const content = document.createElement("span");
+		content.style.cssText = `flex:1;padding:0 6px;color:${fg};`;
+		content.textContent = text.length ? text : "\xA0";
+		row.append(gutter, content);
+		return row;
+	}
+	function buildWordDiffRow(oldLine, newLine, palette) {
+		const container = document.createElement("div");
+		const wordOps = diffArrays(tokenizeWords(oldLine), tokenizeWords(newLine));
+		const oldRow = document.createElement("div");
+		oldRow.style.cssText = `display:flex;background:${palette.removed.bg};`;
+		const oldGutter = document.createElement("span");
+		oldGutter.style.cssText = `flex:none;width:18px;text-align:center;color:${palette.removed.fg};opacity:.75;user-select:none;`;
+		oldGutter.textContent = "-";
+		const oldContent = document.createElement("span");
+		oldContent.style.cssText = "flex:1;padding:0 6px;";
+		for (const op of wordOps) {
+			if (op.type === "add") continue;
+			const span = document.createElement("span");
+			if (op.type === "remove") span.style.cssText = `background:${tint(palette.removed.bg, palette.removed.fg, 35)};color:${palette.removed.fg};text-decoration:line-through;border-radius:2px;`;
+			else span.style.color = palette.neutralFg;
+			span.textContent = op.items.join("");
+			oldContent.appendChild(span);
+		}
+		oldRow.append(oldGutter, oldContent);
+		const newRow = document.createElement("div");
+		newRow.style.cssText = `display:flex;background:${palette.added.bg};`;
+		const newGutter = document.createElement("span");
+		newGutter.style.cssText = `flex:none;width:18px;text-align:center;color:${palette.added.fg};opacity:.75;user-select:none;`;
+		newGutter.textContent = "+";
+		const newContent = document.createElement("span");
+		newContent.style.cssText = "flex:1;padding:0 6px;";
+		for (const op of wordOps) {
+			if (op.type === "remove") continue;
+			const span = document.createElement("span");
+			if (op.type === "add") span.style.cssText = `background:${tint(palette.added.bg, palette.added.fg, 35)};color:${palette.added.fg};font-weight:600;border-radius:2px;`;
+			else span.style.color = palette.neutralFg;
+			span.textContent = op.items.join("");
+			newContent.appendChild(span);
+		}
+		newRow.append(newGutter, newContent);
+		container.append(oldRow, newRow);
+		return container;
+	}
+	//#endregion
 	//#region src/snow/app.tsx
 	window.addEventListener("load", () => {
 		console.log("%cstarting snow helper...", "font-size: 2em; color: red;");
 		const rove = initRouting();
+		initAutoSurface(rove);
+		initJsonDiffEnhancer();
 		GM_registerMenuCommand("Toggle main panel", () => rove.toggle());
 	});
 	//#endregion
